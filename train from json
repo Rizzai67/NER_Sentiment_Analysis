@@ -1,0 +1,173 @@
+"""
+Train Pokemon NER model using generated JSON dataset
+Loads data from train_prompts_orders.json
+"""
+
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader
+from transformers import AutoTokenizer, AdamW, get_linear_schedule_with_warmup
+import json
+
+from config import *
+from model import PokemonNER
+from train_utils import train_epoch, evaluate
+
+
+class PokemonDatasetFromJSON(torch.utils.data.Dataset):
+    """
+    Dataset that loads from the generated JSON file
+    """
+    
+    def __init__(self, json_file, tokenizer, max_length=512):
+        """
+        json_file: path to train_prompts_orders.json
+        tokenizer: HuggingFace tokenizer
+        max_length: max sequence length
+        """
+        # Load JSON data
+        with open(json_file, 'r', encoding='utf-8') as f:
+            self.data = json.load(f)
+        
+        self.tokenizer = tokenizer
+        self.max_length = max_length
+        
+        # Build label mapping from the data
+        # Extract unique Pokemon names from the dataset
+        unique_pokemon = sorted(set(item['target'] for item in self.data))
+        self.pokemon_to_id = {pokemon: idx for idx, pokemon in enumerate(unique_pokemon)}
+        self.id_to_pokemon = {idx: pokemon for pokemon, idx in self.pokemon_to_id.items()}
+        
+        print(f"Loaded {len(self.data)} samples from {json_file}")
+        print(f"Pokemon classes: {unique_pokemon}")
+    
+    def __len__(self):
+        return len(self.data)
+    
+    def __getitem__(self, idx):
+        item = self.data[idx]
+        text = item['prompt']
+        pokemon = item['target']
+        
+        # Tokenize
+        encoding = self.tokenizer(
+            text,
+            add_special_tokens=True,
+            max_length=self.max_length,
+            padding='max_length',
+            truncation=True,
+            return_tensors='pt'
+        )
+        
+        # Convert label to ID
+        pokemon_id = self.pokemon_to_id[pokemon]
+        
+        return {
+            'input_ids': encoding['input_ids'].squeeze(0),
+            'attention_mask': encoding['attention_mask'].squeeze(0),
+            'label': torch.tensor(pokemon_id, dtype=torch.long)
+        }
+
+
+def main():
+    print(f"Using device: {DEVICE}")
+    print("="*50)
+    
+    # Check if JSON file exists
+    import os
+    json_file = "train_prompts_orders.json"
+    if not os.path.exists(json_file):
+        print(f"ERROR: {json_file} not found!")
+        print("Please run the dataset generator first to create the training data.")
+        return
+    
+    # Load tokenizer
+    print("\nLoading tokenizer...")
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+    
+    # Load full dataset from JSON
+    print(f"\nLoading data from {json_file}...")
+    full_dataset = PokemonDatasetFromJSON(json_file, tokenizer, MAX_LENGTH)
+    
+    # Split into train and validation (80-20 split)
+    train_size = int(0.8 * len(full_dataset))
+    val_size = len(full_dataset) - train_size
+    train_dataset, val_dataset = torch.utils.data.random_split(
+        full_dataset, 
+        [train_size, val_size],
+        generator=torch.Generator().manual_seed(42)
+    )
+    
+    print(f"Training samples: {len(train_dataset)}")
+    print(f"Validation samples: {len(val_dataset)}")
+    
+    # Create dataloaders
+    print("\nCreating dataloaders...")
+    train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=2)
+    val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False, num_workers=2)
+    
+    # Get number of classes from dataset
+    num_pokemon = len(full_dataset.pokemon_to_id)
+    
+    # Initialize model
+    print(f"\nInitializing model...")
+    model = PokemonNER(
+        model_name=MODEL_NAME,
+        num_pokemon=num_pokemon,
+        dropout=DROPOUT
+    ).to(DEVICE)
+    
+    print(f"Pokemon classes: {num_pokemon}")
+    print(f"Total parameters: {sum(p.numel() for p in model.parameters()):,}")
+    
+    # Loss function
+    criterion = nn.CrossEntropyLoss()
+    
+    # Optimizer
+    optimizer = AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
+    
+    # Scheduler
+    total_steps = len(train_loader) * NUM_EPOCHS
+    scheduler = get_linear_schedule_with_warmup(
+        optimizer,
+        num_warmup_steps=total_steps // 10,
+        num_training_steps=total_steps
+    )
+    
+    # Training loop
+    print("\nStarting training...")
+    print("="*50)
+    
+    best_val_acc = 0
+    
+    for epoch in range(NUM_EPOCHS):
+        print(f"\nEpoch {epoch + 1}/{NUM_EPOCHS}")
+        print("-"*50)
+        
+        # Train
+        train_loss, train_acc = train_epoch(model, train_loader, optimizer, scheduler, criterion)
+        print(f"\nTraining   - Loss: {train_loss:.4f}, Accuracy: {train_acc:.4f} ({train_acc*100:.2f}%)")
+        
+        # Evaluate
+        val_loss, val_acc = evaluate(model, val_loader, criterion)
+        print(f"Validation - Loss: {val_loss:.4f}, Accuracy: {val_acc:.4f} ({val_acc*100:.2f}%)")
+        
+        # Save best model
+        if val_acc > best_val_acc:
+            best_val_acc = val_acc
+            torch.save({
+                'model_state_dict': model.state_dict(),
+                'pokemon_to_id': full_dataset.pokemon_to_id,
+                'id_to_pokemon': full_dataset.id_to_pokemon
+            }, MODEL_SAVE_PATH)
+            print(f"\n✓ New best model saved! (accuracy: {best_val_acc:.4f})")
+    
+    print("\n" + "="*50)
+    print("Training completed!")
+    print(f"Best accuracy: {best_val_acc:.4f} ({best_val_acc*100:.2f}%)")
+    print(f"Model saved to: {MODEL_SAVE_PATH}")
+    print("="*50)
+
+
+if __name__ == "__main__":
+    main()
